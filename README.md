@@ -43,6 +43,8 @@ The display has a few user-configured options such as which Davis weather statio
 
 Use a text editor to make any changes.  For example, from a terminal window and in the LED\_matrix folder, type: `sudo nano config.json`
 
+If you are configuring for the first time or just making changes, you may want to execute the program manually from a terminal window to ensure there are no error messages shown in the terminal window with respect to the configuration settings.
+
 The following options are found:
 
 Property| |Description
@@ -66,7 +68,8 @@ Property| |Description
 ||`show_UV`|Do you want UV displayed?  If you do not have a UV sensor or just don't want UV on this display, set this to `false`.
 ||`alternate_with_hi_lo_temp`|If set to true, during the daytime, the right side of the display alternates between the UV index and the high and low temperatures.  Otherwise, the UV index is always shown during the day.
 ||`hi_lo_temp_length_seconds`|During each 60 second period, this is the number of seconds that the high and low temperatures are shown instead of the UV index.
-|`adafruit_IO`||The following information is optional.  A free IoT account can be created at Adafruit.com.  Every 10 minutes, this display uploads information about itself, for example, internal CPU temperature, error count and current uptime.  The Adafruit IoT feed can be configured to send an email after a configured amount of inactivity thereby alerting an administrator that the display may be down or has lost WIFI connectivity.
+|`adafruit_IO`||A free IoT account can be created at Adafruit.com.  Every 10 minutes, this display uploads information about itself, for example, internal CPU temperature, error count and current uptime.  The Adafruit IoT feed can be configured to send an email after a configured amount of inactivity thereby alerting an administrator that the display may be down or has lost WIFI connectivity.
+||`enabled`|Set to `true` or `false`.  If true, enter your account information in the following fields.
 ||`user`|Enter your Adafruit username here.
 ||`key`|Adafruit API key.
 ||`feed`|Adafruit feed name “key”.
