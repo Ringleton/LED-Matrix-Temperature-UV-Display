@@ -3,8 +3,8 @@
 # MIT License
 # Copyright (c) 2026 by Russell Ingleton
 
-from time import sleep
-from datetime import datetime
+from time import sleep, monotonic
+from datetime import datetime, timedelta
 import os
 import sys
 import json
@@ -12,7 +12,8 @@ import colorsys
 import ryb2rgb
 import requests
 from requests.exceptions import ConnectionError
-import threading
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 import argparse
 from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
 import board
@@ -166,12 +167,20 @@ class Config:
             exit(1)
 
         self.op_hours_24_hours_per_day = jdata["operating_hours"]["24_hours_per_day"]
-        try:
-            self.open_at = datetime.strptime(jdata["operating_hours"]["on_time"], '%H:%M').time()
-            self.closed_at = datetime.strptime(jdata["operating_hours"]["off_time"], '%H:%M').time()
-        except ValueError:
-            logging.critical('Invalid operating hours in configuration file: %s', filename)
-            exit(1)
+        
+        self.open_at = self.closed_at = None
+
+        if not self.op_hours_24_hours_per_day:
+            try:
+                self.open_at = datetime.strptime(jdata["operating_hours"]["on_time"], '%H:%M').time()
+                self.closed_at = datetime.strptime(jdata["operating_hours"]["off_time"], '%H:%M').time()
+            except ValueError:
+                logging.critical('Invalid operating hours in configuration file: %s', filename)
+                exit(1)
+                
+            if self.open_at > self.closed_at:
+                logging.critical('Check configuration file - \"on_time\" must come before \"off_time\".')
+                exit(1)
 
         self.use_sensor = jdata["dimmer"]["use_sensor"]
         self.max_brightness_percent = jdata["dimmer"]["max_brightness_percent"]
@@ -189,6 +198,7 @@ class Config:
             self.hi_lo_temp_length_seconds = 55
 
         # Using Adafruit IO feed to upload statistics and monitor if down.
+        self.IoT_enabled = jdata["adafruit_IO"]["enabled"]
         self.adafruitIO_user = jdata["adafruit_IO"]["user"]
         self.adafruitIO_key = jdata["adafruit_IO"]["key"]
         self.adafruitIO_feed = jdata["adafruit_IO"]["feed"]
@@ -220,10 +230,7 @@ class Data:
         self.master_error_count = 0  # for testing purposes.  Overall # of API errors.  Prints in log file.
         self.start_time = datetime.now()
 
-        # timer threads
-        self.timer_main = None
-        self.timer_blink = None
-        self.timer_show_UV = None
+        self.show_UV_countdown = 0
 
         self.canvas = self.matrix.CreateFrameCanvas()
 
@@ -255,17 +262,16 @@ class Data:
         self.lux_sensor_available = False 
         if self.config.use_sensor:
             try:
-                self.i2c = board.I2C()
-
-                # Grab first reading to ensure sensor is available
-                self.sensor = adafruit_veml7700.VEML7700(self.i2c)
+                # Enable and grab first reading to ensure sensor is available
+                self.sensor = adafruit_veml7700.VEML7700(board.I2C())
                 self.lux_sensor_available = True
 
             except:
                 logging.warning('Light sensor not found or not connected, falling back to software mode.')
 
         # create a REST client instance for the IoT feed
-        self.io_client = Client(self.config.adafruitIO_user, self.config.adafruitIO_key)
+        if self.config.IoT_enabled:
+            self.io_client = Client(self.config.adafruitIO_user, self.config.adafruitIO_key)
         
         self.cputemp=CPUTemperature
 
@@ -273,6 +279,7 @@ class Data:
 # This function will get all temperature values and store for use
 def get_temp(data):
 
+    current_time = datetime.now()
     # Use the V1 API if a username was specified in the config file.
     if data.config.davis_user != "":
         DAVIS_V1_API_BASE = "https://api.weatherlink.com/v1/NoaaExt.json?user="
@@ -497,7 +504,7 @@ def get_temp(data):
                                             pass
 
                                         #  A zero-cost subscription provides 15 minute interval updates so anything over that means out of date.
-                                        if timestamp is not None and ((datetime.now()-datetime.fromtimestamp(timestamp)).total_seconds() / 60) > 16:
+                                        if timestamp is not None and ((current_time-datetime.fromtimestamp(timestamp)).total_seconds() / 60) > 16:
                                             data.error_count += 1
                                             data.master_error_count += 1
                                             logging.warning('Consecutive error count: %d.  Total error count: %d.\n'
@@ -505,7 +512,7 @@ def get_temp(data):
                                                             '                     Check the local Davis Weatherlink transmitter device and its network\n'
                                                             '                     connectivity.  There is nothing wrong with this display system!',
                                                             data.error_count, data.master_error_count,
-                                                            round((datetime.now()-datetime.fromtimestamp(timestamp)).total_seconds() / 60))
+                                                            round((current_time-datetime.fromtimestamp(timestamp)).total_seconds() / 60))
 
                                             # The first time we are here, data is already 15 minutes old so waiting 5 more times = 20 minutes to error.
                                             if data.error_count > 5:
@@ -534,9 +541,9 @@ def get_temp(data):
                                         # Check to see if we have a new daily high or low
                                         # if previous hi/lo date is different than now or if we have a new high or new low,
                                         # then set our new hi/lo values and update the file
-                                        if data.hi_low_date != datetime.now().timetuple().tm_yday:
+                                        if data.hi_low_date != current_time.timetuple().tm_yday:
                                             #  we have a new day for highs and lows
-                                            data.hi_low_date = datetime.now().timetuple().tm_yday
+                                            data.hi_low_date = current_time.timetuple().tm_yday
                                             data.temp_high = -999
                                             data.temp_low = 999
 
@@ -744,7 +751,7 @@ def get_sunrise_sunset(data, horizon):
 
 def estimate_brightness(data):
     # How bright is it outside?  Sun may not be above the horizon but it could be dawn or dusk.
-    # Looks at nighttime, daytime and twilight hours to esimate light level.  Returns 0.0 to 1.0.
+    # Looks at nighttime, daytime and twilight hours to estimate light level.  Returns 0.0 to 1.0.
     # Used to determine display brightness if not using light sensor
 
     # Get sunrise, sunset based on our true horizon
@@ -810,45 +817,32 @@ def set_brightness(data):
     data.matrix.brightness = b
 
 
-# When after hours, clear the display but show a blinking cursor so we know that the display is still active.
-class Blink_pixel:
+def heartbeat(data):
+    # This is a one second timer that runs continuously.
+    # During open hours, used as trigger to switch between hi/lows and UV on the right side.
+    # When after hours, show a blinking cursor so we know that the display is still active.
 
-    def __init__(self, data):
-        self.data = data
-        self.on = False
-        
-        self.data.canvas.Clear()
+    # If alternating between hi/lows then UV, when UV timer hits zero, show UV
+    if not data.after_hours:
+        if data.show_UV_countdown > 0:
+            data.show_UV_countdown -= 1
+            
+            if data.show_UV_countdown == 0:
+                data.show_hi_lo_temp = False
+                refresh_display(data)
 
-    def blink(self):
+    # Else, it is after hours so display the blinking cursor.
+    else:
+        # RGB of 150 is light grey
+        i = 150 if datetime.now().second % 2 else 0
+        h = data.matrix.height
+        w = data.matrix.width
 
-        self.on = not self.on
-        if self.on:
-            x = 150  # lighter white
-        else:
-            x = 0
+        # Place a 2 X 2 cursor in the lower right corner
+        graphics.DrawLine(data.canvas, w - 2, h - 2, w - 1, h - 2, graphics.Color(i, i, i))
+        graphics.DrawLine(data.canvas, w - 2, h - 1, w - 1, h - 1, graphics.Color(i, i, i))
 
-        # See if we are still in the non-operational hours and if so, display the cursor and fire this to run again in one second.
-        # Otherwise, this method just ends and does not retrigger until the main loop fires it up at the start of the next end-of-day.
-        if self.data.after_hours == True:
-            # closed hours
-
-            h = self.data.matrix.height
-            w = self.data.matrix.width
-
-            # Place a 2 X 2 cursor in the lower right corner
-            graphics.DrawLine(self.data.canvas, w - 2, h - 2, w - 1, h - 2, graphics.Color(x, x, x))
-            graphics.DrawLine(self.data.canvas, w - 2, h - 1, w - 1, h - 1, graphics.Color(x, x, x))
-
-            self.data.matrix.SwapOnVSync(self.data.canvas)
-
-            # Fire this method again in one second to toggle the cursor
-            self.data.timer_blink = threading.Timer(1, self.blink)
-            self.data.timer_blink.start()
-
-
-def enable_UV(data):
-    data.show_hi_lo_temp = False
-    refresh_display(data)
+        data.matrix.SwapOnVSync(data.canvas)
 
 
 def refresh_display(data):
@@ -1009,9 +1003,7 @@ def main_loop(data):
         set_brightness(data)
 
         # see if we are in the non-operational hours
-        current = datetime.strptime(datetime.now().strftime("%H:%M"), "%H:%M").time()
-
-        if not data.config.op_hours_24_hours_per_day and not (data.config.open_at <= current < data.config.closed_at):
+        if not data.config.op_hours_24_hours_per_day and not (data.config.open_at <= datetime.now().time() < data.config.closed_at):
             # closed hours
             
             # Even if it is after hours, if we are using the V2 API, we must continuously
@@ -1022,17 +1014,17 @@ def main_loop(data):
             if data.config.davis_user == "":  # Using V2 API
                 get_temp(data)
                 
-            # if the after hours timer has never been initialize or we are just entering after hours for the first time today...
-            if not data.timer_blink or not data.after_hours:
+            # if we are just entering after hours for the first time today...
+            if not data.after_hours:
 
+                data.canvas.Clear()
                 data.after_hours = True
-                Blink_pixel(data).blink()
 
         else:  # opening hours
 
             success, msg = get_temp(data)
 
-            # This will cause the after hours blinking to not re-trigger itself.
+            # This will disable the after hours cursor blinking
             data.after_hours = False
 
             if success:
@@ -1049,9 +1041,8 @@ def main_loop(data):
                     # Sun high in the sky (show UV) but you wanted to still show high/lows initially
                     data.show_hi_lo_temp = True
 
-                    # Set a timer to flip back to UV in a few (configurable) seconds
-                    data.timer_show_UV = threading.Timer(data.config.hi_lo_temp_length_seconds, enable_UV, [data])
-                    data.timer_show_UV.start()
+                    # Set a countdown timer to flip back to UV in a few (configurable) seconds
+                    data.show_UV_countdown = data.config.hi_lo_temp_length_seconds
 
                 else:  # The sun is above and we want only UV
                     data.show_hi_lo_temp = False
@@ -1064,34 +1055,41 @@ def main_loop(data):
         # For monitoring purposes, send IoT feed CPU temperature every 10 minutes
         # If enabled, an email notification is sent if nothing received after one hour.
         if datetime.now().minute % 10 == 0:
-            try:
-                #  CPU T:61.3 Err:123 Up:123 Mem Use:45% Light:30k Brightness:100%
-                message = "CPU T:%4.1f Err:%3d" % (data.cputemp().temperature, data.master_error_count )
-                message += " Up:%3d Mem Use:%2d%%" % ((datetime.now()-data.start_time).days, psutil.virtual_memory().percent)
-                message += " Light:"
-                if data.light > 999:
-                    message += "%2dk" % int(data.light/1000)
-                else:
-                    message += "%3d" % data.light
-                message += " Brightness:%3d%%" % data.matrix.brightness
-
-                data.io_client.send(data.config.adafruitIO_feed, message)
+            
+            # if Pi recently cold-started, network time may not be correct for a couple minutes
+            # So let's update it just in case.  720 seconds = 12 minutes.
+            if monotonic() < 720:
+                data.start_time = datetime.now() - timedelta(seconds=monotonic())
                 
-            except (requests.exceptions.RequestException, RequestError):
-                pass
-                # We don't care if this fails or why as we will
-                # receive the email notification after one hour
-                # First exception above captures Connection error timeouts
-                # and second exception captures a bad API key
-                
-            except Exception as err:
-                # Catch anything else here
-                data.master_error_count += 1
-                logging.error(f'Total error count: {data.master_error_count}.\n'
-                    f'                     An unhandled exception occurred. {type(err).__name__}: {err}')
+            if data.config.IoT_enabled:
+                try:
+                    #  CPU T:61.3 Err:123 Up:123 Mem Use:45% Light:30k Brightness:100%
+                    message = "CPU T:%4.1f Err:%3d" % (data.cputemp().temperature, data.master_error_count )
+                    message += " Up:%3d Mem Use:%2d%%" % ((datetime.now()-data.start_time).days, psutil.virtual_memory().percent)
+                    message += " Light:"
+                    if data.light > 999:
+                        message += "%2dk" % int(data.light/1000)
+                    else:
+                        message += "%3d" % data.light
+                    message += " Brightness:%3d%%" % data.matrix.brightness
 
-        # Fire this main loop again in 60 seconds
-        sleep(60)
+                    data.io_client.send(data.config.adafruitIO_feed, message)
+                    
+                except (requests.exceptions.RequestException, RequestError):
+                    pass
+                    # We don't care if this fails or why as we will
+                    # receive the email notification after one hour
+                    # First exception above captures Connection error timeouts
+                    # and second exception captures a bad API key
+                    
+                except Exception as err:
+                    # Catch anything else here
+                    data.master_error_count += 1
+                    logging.error(f'Total error count: {data.master_error_count}.\n'
+                        f'                     An unhandled exception occurred. {type(err).__name__}: {err}')
+
+        # Fire this main loop again at the top of every minute
+        sleep(60-datetime.now().second)
         
     #End while True:
 
@@ -1099,20 +1097,20 @@ def main_loop(data):
 def run():
 
     # Create up to 3 backups of logfiles if they exist
-    filename = 'logfile.'
-    if os.path.exists(filename+'2'):
-        shutil.copy2(filename+'2', filename+'3')
-    if os.path.exists(filename+'1'):
-        shutil.copy2(filename+'1', filename+'2')
-    if os.path.exists(filename+'log'):
-        shutil.copy2(filename+'log', filename+'1')
+    filename = 'logfile'
+    for i in reversed (range(3)):
+        fromStr = filename+"."+str(i) if i != 0 else filename+".log"
+        toStr = filename+"."+str(i+1)
+                      
+        if os.path.exists(fromStr):
+            shutil.copy2(fromStr, toStr)
         
     # Set up logging to write to both a file and to the console
     logFormatter = logging.Formatter('%(asctime)s %(levelname)s Line:%(lineno)4d %(message)s', datefmt='%Y-%m-%d, %H:%M:%S')
     rootLogger = logging.getLogger()
     rootLogger.setLevel(logging.INFO)
 
-    fileHandler = logging.FileHandler(filename+'log', "w")
+    fileHandler = logging.FileHandler(filename+'.log', "w")
     fileHandler.setFormatter(logFormatter)
     rootLogger.addHandler(fileHandler)
 
@@ -1120,7 +1118,11 @@ def run():
     consoleHandler.setFormatter(logFormatter)
     rootLogger.addHandler(consoleHandler)
 
+    # Don't log the lower INFO and WARNING messages from apscheduler
+    logging.getLogger("apscheduler").setLevel(logging.ERROR)
+    
     logging.info('Executing temperature display')
+
     # Get command line arguments, if any
     commandArgs = args()
 
@@ -1136,7 +1138,11 @@ def run():
     # initialize our global data variables
     data = Data(config, matrix)
     
-    # testing
+    # set up a single-instance, one second timer to blink a cursor (after hours only)
+    scheduler = BackgroundScheduler()
+    heartbeat_job = scheduler.add_job(heartbeat, trigger=IntervalTrigger(seconds=1), args=[data])
+    scheduler.start()
+    
     # set up keyboard listener for stats and testing purposes
     listener = keyboard.Listener(functools.partial(on_key_press, data))
     listener.start()
@@ -1145,14 +1151,10 @@ def run():
         # main_loop runs in an infinite While True loop
         main_loop(data)
 
-
     except KeyboardInterrupt:
 
         # Kill any timers that were running
-        if data.timer_blink:
-            data.timer_blink.cancel()
-        if data.timer_show_UV:
-            data.timer_show_UV.cancel()
+        scheduler.shutdown(wait=False)
 
         listener.stop()
         

@@ -24,6 +24,7 @@
          "hi_lo_temp_length_seconds": 10
      },
     "adafruit_IO": {
+        "enabled": false,
         "user": "Optional username would go here",
         "key": "And key would go here",
         "feed": "Feed name aka key"
